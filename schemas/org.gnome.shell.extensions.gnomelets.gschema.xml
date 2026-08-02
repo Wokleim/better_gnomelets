@@ -76,6 +76,34 @@
       <summary>Jump Power</summary>
       <description>The vertical force of the jump.</description>
     </key>
+    <key name="surface-walking" type="b">
+      <default>true</default>
+      <summary>Walk on Screen Content</summary>
+      <description>
+        If true, gnomelets detect the edges drawn around them on the screen
+        (lines of text, images, buttons...) and can walk on them, instead of
+        only walking on window frames.
+      </description>
+    </key>
+    <key name="surface-sensitivity" type="i">
+      <range min="5" max="120"/>
+      <default>30</default>
+      <summary>Surface Sensitivity</summary>
+      <description>
+        Brightness difference needed for a horizontal edge to be considered a
+        surface. Lower values detect fainter surfaces.
+      </description>
+    </key>
+    <key name="surface-scan-rate" type="i">
+      <range min="1" max="20"/>
+      <default>10</default>
+      <summary>Surface Scans per Second</summary>
+      <description>
+        Maximum number of small screen captures done per second, shared by all
+        gnomelets. Lower values use less CPU but make the gnomelets react more
+        slowly to what changes on the screen.
+      </description>
+    </key>
     <key name="spawn-offset" type="i">
       <default>0</default>
       <summary>Spawn Offset from Top</summary>

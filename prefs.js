@@ -232,6 +232,51 @@ export default class DesktopGnomeletsPreferences extends ExtensionPreferences {
         indicatorRow.add_suffix(indicatorSwitch);
         group.add(indicatorRow);
 
+        // Surface Walking Group
+        const surfaceGroup = new Adw.PreferencesGroup({
+            title: 'Walk on Screen Content',
+            description: 'Gnomelets scan a small area around themselves to find the edges ' +
+                'drawn on the screen (text, images, buttons...) and walk on them.',
+        });
+        page.add(surfaceGroup);
+
+        const surfaceRow = new Adw.ActionRow({
+            title: 'Enable Surface Detection',
+            subtitle: 'When disabled, gnomelets only walk on window frames',
+        });
+        const surfaceSwitch = new Gtk.Switch({ valign: Gtk.Align.CENTER });
+        settings.bind('surface-walking', surfaceSwitch, 'active', Gio.SettingsBindFlags.DEFAULT);
+        surfaceRow.add_suffix(surfaceSwitch);
+        surfaceGroup.add(surfaceRow);
+
+        const sensitivityRow = new Adw.ActionRow({
+            title: 'Sensitivity',
+            subtitle: 'Contrast needed to consider an edge walkable (lower detects more)',
+        });
+        const sensitivitySpin = new Gtk.SpinButton({
+            adjustment: new Gtk.Adjustment({ lower: 5, upper: 120, step_increment: 5 }),
+            numeric: true,
+            valign: Gtk.Align.CENTER,
+        });
+        settings.bind('surface-sensitivity', sensitivitySpin, 'value', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('surface-walking', sensitivityRow, 'sensitive', Gio.SettingsBindFlags.GET);
+        sensitivityRow.add_suffix(sensitivitySpin);
+        surfaceGroup.add(sensitivityRow);
+
+        const scanRateRow = new Adw.ActionRow({
+            title: 'Scans per Second',
+            subtitle: 'CPU budget: lower reacts more slowly, higher costs more',
+        });
+        const scanRateSpin = new Gtk.SpinButton({
+            adjustment: new Gtk.Adjustment({ lower: 1, upper: 20, step_increment: 1 }),
+            numeric: true,
+            valign: Gtk.Align.CENTER,
+        });
+        settings.bind('surface-scan-rate', scanRateSpin, 'value', Gio.SettingsBindFlags.DEFAULT);
+        settings.bind('surface-walking', scanRateRow, 'sensitive', Gio.SettingsBindFlags.GET);
+        scanRateRow.add_suffix(scanRateSpin);
+        surfaceGroup.add(scanRateRow);
+
         // Actions Group
         const actionsGroup = new Adw.PreferencesGroup({ title: 'Actions' });
         page.add(actionsGroup);

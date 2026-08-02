@@ -10,7 +10,17 @@ import {
     GRAVITY,
     WALK_SPEED,
     isWindowMaximized,
-    UPDATE_INTERVAL_MS
+    UPDATE_INTERVAL_MS,
+    SURFACE_CLIMB_COOLDOWN,
+    SURFACE_CLIMB_LOOK_UP,
+    SURFACE_COVERAGE_LAND,
+    SURFACE_COVERAGE_STEP,
+    SURFACE_LOOK_DOWN,
+    SURFACE_LOOK_UP,
+    SURFACE_MARGIN_X,
+    SURFACE_MIN_CLIMB,
+    SURFACE_STEP_DOWN,
+    SURFACE_STEP_UP
 } from './utils.js';
 
 /**
@@ -37,6 +47,10 @@ export const Gnomelet = GObject.registerClass(
             this._animationTimer = 0; // Counter for animation timing
             this._savedFacing = Math.random() > 0.5; // Initial Direction
             this._idleTimer = 0; // Countdown for how long to stay idle
+
+            // --- Surface Detection State ---
+            this._surfaceMiss = 0;  // consecutive ticks without a usable edge map
+            this._climbTimer = Math.floor(Math.random() * SURFACE_CLIMB_COOLDOWN);
 
             // --- Configurable Dimensions ---
             this._frameWidth = frameWidth;
@@ -366,12 +380,17 @@ export const Gnomelet = GObject.registerClass(
         /**
          * Main update loop for the gnomelet.
          */
-        update(windows, forceBackground, dockContainer) {
+        update(windows, forceBackground, dockContainer, surfaces) {
             if (!this.actor) return; // Guard against updates after destruction
             if (this._state === State.DRAGGING) {
                 this._updateAnimation();
                 return;
             }
+
+            // Edge detection is only meaningful when the gnomelet is drawn in
+            // front of the windows: in background mode what is on the screen
+            // is not what the gnomelet is walking on.
+            let useSurfaces = !!surfaces && surfaces.enabled && !forceBackground;
 
             // Physics (Gravity)
             if (this._state === State.FALLING || this._state === State.JUMPING) {
@@ -439,32 +458,47 @@ export const Gnomelet = GObject.registerClass(
             // --- Collision Detection ---
             let onGround = false;
             let landedOnWindow = null;
+            let prevFeetY = prevY + this._displayH;
+
+            // Ask for a fresh edge map of the small area around the feet.
+            // The scanner decides on its own if/when it can afford a capture.
+            if (useSurfaces) this._requestSurfaceScan(surfaces, prevFeetY, feetY);
 
             if (this._vy >= 0) { // Only collide if falling downwards
+                // Every candidate ground is collected, the highest one wins:
+                // that is the first surface the feet meet on their way down.
+                let best = null;
+
                 for (let win of windows) {
                     let rect = win.rect;
 
                     // Hitbox: Feet within window width AND close to top edge
-                    let prevFeetY = prevY + this._displayH;
                     let inHorizontalRange = (feetX >= rect.x) && (feetX <= rect.x + rect.width);
                     let inVerticalRange = (feetY >= rect.y) && (prevFeetY <= rect.y + 25);
 
                     if (inHorizontalRange && inVerticalRange) {
-                        this._y = rect.y - this._displayH;
-                        this._vy = 0;
-                        onGround = true;
-                        landedOnWindow = win;
-                        break;
+                        if (!best || rect.y < best.y)
+                            best = { y: rect.y, win };
                     }
                 }
 
                 // Allow landing on screen bottom (Floor)
-                if (!landedOnWindow) {
-                    if (feetY >= floorY) {
-                        this._y = floorY - this._displayH;
-                        this._vy = 0;
-                        onGround = true;
-                    }
+                if (feetY >= floorY && (!best || floorY < best.y))
+                    best = { y: floorY, win: null };
+
+                // Anything drawn on the screen (text, images, buttons...)
+                let ledge = useSurfaces
+                    ? this._probeSurface(surfaces, feetX, prevFeetY, feetY)
+                    : null;
+                if (ledge !== null && (!best || ledge < best.y))
+                    best = { y: ledge, win: null };
+
+                if (best) {
+                    this._y = best.y - this._displayH;
+                    this._vy = 0;
+                    onGround = true;
+                    landedOnWindow = best.win;
+                    feetY = this._y + this._displayH;
                 }
             }
 
@@ -596,6 +630,21 @@ export const Gnomelet = GObject.registerClass(
                     }
                 }
 
+                // Same idea for the surfaces found by edge detection: if there
+                // is a ledge above the head, it is worth jumping on it.
+                if (!canJump && useSurfaces) {
+                    let reach = Math.min(this._maxJumpHeight, SURFACE_CLIMB_LOOK_UP);
+                    let [footX0, footX1] = this._footSpan(currFeetX);
+                    let ledgeAbove = surfaces.findLedge(footX0, footX1,
+                        currFeetY - reach, currFeetY - SURFACE_MIN_CLIMB,
+                        SURFACE_COVERAGE_STEP, true /* nearest above the feet */);
+
+                    if (ledgeAbove !== null &&
+                        (ledgeAbove - this._displayH) >= currentMonitor.y) {
+                        canJump = true;
+                    }
+                }
+
                 // If useful, chance to jump
                 if (canJump) {
                     if (Math.random() < 0.25) {
@@ -613,6 +662,98 @@ export const Gnomelet = GObject.registerClass(
 
             this._updateAnimation();
             this.actor.set_position(Math.floor(this._x), Math.floor(this._y));
+        }
+
+        /**
+         * Horizontal span of the feet, used as the sampling window for edge
+         * detection. Only the middle of the sprite is taken into account so a
+         * gnomelet does not hang in the air by the tip of its sprite.
+         */
+        _footSpan(feetX) {
+            let half = Math.max(4, Math.floor(this._displayW * 0.22));
+            return [feetX - half, feetX + half];
+        }
+
+        /**
+         * Tells the scanner which part of the screen this gnomelet needs to
+         * know about. Only a small box around the feet is ever requested.
+         */
+        _requestSurfaceScan(surfaces, prevFeetY, feetY) {
+            let lookUp = SURFACE_LOOK_UP;
+
+            // Once in a while, look higher up to find a ledge to climb on.
+            this._climbTimer--;
+            if (this._climbTimer <= 0) {
+                this._climbTimer = SURFACE_CLIMB_COOLDOWN;
+                if (this._state === State.WALKING)
+                    lookUp = Math.min(this._maxJumpHeight, SURFACE_CLIMB_LOOK_UP);
+            }
+
+            let top = Math.min(prevFeetY, feetY) - lookUp;
+            let bottom = Math.max(prevFeetY, feetY) + SURFACE_LOOK_DOWN;
+
+            // The box is wider than the sprite so that the cached map stays
+            // usable for the next few frames while the gnomelet walks.
+            let urgency = this._surfaceMiss;
+            if (this._state === State.WALKING || this._state === State.FALLING)
+                urgency += 2;
+
+            surfaces.request(
+                this._x - SURFACE_MARGIN_X,
+                top,
+                this._displayW + 2 * SURFACE_MARGIN_X,
+                bottom - top,
+                urgency);
+        }
+
+        /**
+         * Looks for ground in the edge map.
+         *
+         * While falling, the whole distance covered during this frame is
+         * tested so that a fast gnomelet cannot tunnel through a thin surface.
+         * While standing, a small window around the feet is tested instead:
+         * that is what lets a gnomelet follow the uneven top of a line of text
+         * and start falling when the line ends.
+         */
+        _probeSurface(surfaces, feetX, prevFeetY, feetY) {
+            let [x0, x1] = this._footSpan(feetX);
+
+            let ledge;
+            if (feetY - prevFeetY > 0.5) {
+                ledge = surfaces.findLedge(x0, x1, prevFeetY - 1, feetY,
+                    SURFACE_COVERAGE_LAND);
+            } else if (this._state === State.WALKING || this._state === State.IDLE) {
+                ledge = surfaces.findLedge(x0, x1,
+                    feetY - SURFACE_STEP_UP, feetY + SURFACE_STEP_DOWN,
+                    SURFACE_COVERAGE_STEP);
+            } else {
+                ledge = null;
+            }
+
+            this._surfaceMiss = (ledge === null)
+                ? Math.min(this._surfaceMiss + 1, 3)
+                : 0;
+
+            return ledge;
+        }
+
+        /**
+         * Hides/restores the sprite while the screen is being captured, so
+         * that gnomelets never detect themselves as a surface. The capture is
+         * synchronous, so nothing is ever displayed in this state.
+         */
+        setCaptureVisible(visible) {
+            if (!this.actor) return;
+
+            if (visible) {
+                if (this._captureOpacity !== undefined) {
+                    this.actor.opacity = this._captureOpacity;
+                    this._captureOpacity = undefined;
+                }
+            } else if (this._captureOpacity === undefined) {
+                this._captureOpacity = this.actor.opacity;
+                this.actor.opacity = 0;
+            }
         }
 
         /**

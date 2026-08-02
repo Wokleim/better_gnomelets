@@ -3,6 +3,7 @@ import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { GnomeletManager } from './manager.js';
 import { GnomeletIndicator } from './indicator.js';
+import { runProbe } from './_probe.js';
 
 /**
  * Extension Entry Point
@@ -18,6 +19,8 @@ export default class DesktopGnomeletsExtension extends Extension {
             () => this._updateIndicator(), this);
 
         this._updateIndicator();
+
+        try { runProbe(this); } catch (e) { console.error(e); }
     }
 
     disable() {

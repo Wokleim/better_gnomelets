@@ -7,6 +7,7 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 import { Gnomelet } from './gnomelet.js';
+import { SurfaceScanner } from './surfaces.js';
 import { isWindowMaximized, UPDATE_INTERVAL_MS } from './utils.js';
 
 /**
@@ -22,6 +23,7 @@ export const GnomeletManager = GObject.registerClass(
             this._windows = [];
             this._timerId = 0;
             this._cancellable = null;
+            this._surfaces = null;
 
             // Resource cache: { [type: string]: { frames: GIcon[], w: int, h: int } }
             this._resources = {};
@@ -187,6 +189,11 @@ export const GnomeletManager = GObject.registerClass(
             this._cancellable = new Gio.Cancellable();
             this._settings.connectObject('changed', this._onSettingsChanged.bind(this), this);
 
+            // Screen edge detection: lets the gnomelets walk on whatever is
+            // drawn on the screen and not only on window frames.
+            this._surfaces = new SurfaceScanner(this._settings);
+            this._surfaces.setVisibilityHook(v => this._setGnomeletsVisible(v));
+
             // Monitor system scale changes
             let themeContext = St.ThemeContext.get_for_stage(global.stage);
             if (themeContext) {
@@ -241,6 +248,19 @@ export const GnomeletManager = GObject.registerClass(
             this._settings.disconnectObject(this);
             this._destroyGnomelets();
             this._resources = {};
+
+            if (this._surfaces) {
+                this._surfaces.destroy();
+                this._surfaces = null;
+            }
+        }
+
+        /**
+         * Hides/restores every gnomelet while the screen is captured by the
+         * surface scanner, so they are not detected as surfaces themselves.
+         */
+        _setGnomeletsVisible(visible) {
+            for (let p of this._gnomelets) p.setCaptureVisible(visible);
         }
 
         /**
@@ -464,6 +484,8 @@ export const GnomeletManager = GObject.registerClass(
          */
         _tick() {
             try {
+                if (this._surfaces) this._surfaces.beginTick();
+
                 this._windows = [];
                 let actors = global.window_group.get_children();
                 let focusWindow = global.display.focus_window;
@@ -590,7 +612,12 @@ export const GnomeletManager = GObject.registerClass(
                     this._windows.push(...dockWindows);
                 }
 
-                for (let p of this._gnomelets) p.update(this._windows, forceBackground, dockContainer);
+                for (let p of this._gnomelets)
+                    p.update(this._windows, forceBackground, dockContainer, this._surfaces);
+
+                // Starts at most one screen capture, for the gnomelet that
+                // needs it the most.
+                if (this._surfaces) this._surfaces.endTick();
             } catch (e) {
                 console.error(e);
             }
