@@ -18,6 +18,7 @@ You can now select Santa as your desktop companion to bring some festive cheer t
 *   **Custom Characters**: Easily add your own pixel-art characters.
 *   **Physics-based Movement**: Gnomelets obey gravity, falling naturally and landing on solid surfaces.
 *   **Window Interaction**: They detect open windows and can walk along their title bars and top edges.
+*   **Walk on Screen Content**: Gnomelets no longer limit themselves to window frames—they detect the edges of anything actually drawn on the screen (lines of text, images, buttons...) and can walk, land on, and even climb on them.
 *   **Pixel-Art Animations**: Smooth idle, walking, jumping, and falling animations.
 *   **State Persistence**: Gnomelets remember where they were even after you restart the shell or disable/enable the extension.
 *   **Multi-Monitor Support**: They can travel and spawn across all your connected screens.
@@ -37,6 +38,9 @@ You can customize your experience via the extension settings:
 *   **Dock Support**: Explicitly select "Dash to Dock (Ubuntu Dock)", "Dash to Panel", or "None" to optimize interaction.
 *   **Allows Interaction**: Now you can enable/disable the ability to drag and drop gnomelets with your mouse!
 *   **Jump Power**: Configure the vertical jump strength to make gnomelets hop higher or lower.
+*   **Walk on Screen Content**: Enable or disable surface detection. When on, gnomelets scan a small area around themselves to find edges drawn on the screen and walk on them (instead of only walking on window frames).
+*   **Sensitivity**: Adjust the brightness contrast needed for an edge to be considered walkable. Lower values detect fainter surfaces.
+*   **Scans per Second**: Control the CPU budget of screen captures, shared by all gnomelets. Lower values react more slowly but cost less.
 *   **Spawn Offset from Top**: Customize the vertical offset from the top of the screen where gnomelets spawn.
 
 ## Adding Custom Characters
