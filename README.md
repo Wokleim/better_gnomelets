@@ -5,7 +5,13 @@ Brighten up your GNOME desktop with **Gnomelets**! This extension brings small, 
 
 Watch as they fall from the top of the screen, land on your active windows, and explore your desktop environment with charming pixel-art animations.
 
+## Demo
+
+Original (already super cool):
 https://github.com/user-attachments/assets/2a6e47ec-c063-4d65-87ba-e7559144d641
+
+New version (the cooler version):
+![Demo](images/display.png)
 
 ## 🎄 Christmas Special Edition 🎄
 
