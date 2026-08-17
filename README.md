@@ -7,7 +7,7 @@ Watch as they fall from the top of the screen, land on your active windows, and 
 
 ## Demo
 
-Original (already super cool):
+Original (already super cool):  
 https://github.com/user-attachments/assets/2a6e47ec-c063-4d65-87ba-e7559144d641
 
 New version (the cooler version):
