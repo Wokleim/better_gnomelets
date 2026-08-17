@@ -71,3 +71,4 @@ Want to add your own character? It's easy!
 
 ---
 *Created with ❤️ for the GNOME community.*
+*All credits for the backbone of this extension to [SneakyRam](https://github.com/SneakyRam/gnomelets)! Check the original repo (this repo is not going to be maintained, but the SneakyRam's is).*
