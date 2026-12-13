@@ -11,6 +11,24 @@ import { SurfaceScanner } from './surfaces.js';
 import { isWindowMaximized, UPDATE_INTERVAL_MS } from './utils.js';
 
 /**
+ * Whether a window counts as "maximized/fullscreen" for the occlusion logic
+ * (also excludes the Desktop Icons NG window and non-normal windows).
+ * Module-level so it is not re-created on every tick.
+ */
+function isRelevantWindow(w) {
+    if (!w || w.minimized || w.get_window_type() !== Meta.WindowType.NORMAL) {
+        return false;
+    }
+
+    // Exclude Desktop Icons NG (DING) invisible window
+    if (w.gtk_application_object_path === '/com/rastersoft/ding') {
+        return false;
+    }
+
+    return isWindowMaximized(w);
+}
+
+/**
  * GnomeletManager Class
  * Orchestrates the lifecycle of all characters and global resources.
  */
@@ -21,9 +39,26 @@ export const GnomeletManager = GObject.registerClass(
             this._gnomelets = [];
             this._settings = settings;
             this._windows = [];
+            this._maximizedIndices = [];
             this._timerId = 0;
             this._cancellable = null;
             this._surfaces = null;
+
+            // Cached scene state: the window list and the uiGroup child list
+            // are only re-enumerated when they actually change (or every 60
+            // ticks as a safety net), instead of on every single tick.
+            this._windowActors = [];
+            this._uiChildren = [];
+            this._sceneDirty = true;
+            this._uiDirty = true;
+            this._zDirty = true;
+            this._tickCount = 0;
+            this._sceneHandlers = [];
+
+            // Setting strings are cached; they change rarely and GSettings
+            // get_string() is comparatively expensive to call per tick.
+            this._floorMode = settings.get_string('floor-z-order');
+            this._dockMode = settings.get_string('dock-support');
 
             // Resource cache: { [type: string]: { frames: GIcon[], w: int, h: int } }
             this._resources = {};
@@ -194,6 +229,29 @@ export const GnomeletManager = GObject.registerClass(
             this._surfaces = new SurfaceScanner(this._settings);
             this._surfaces.setVisibilityHook(v => this._setGnomeletsVisible(v));
 
+            // Cache the scene instead of re-enumerating it on every tick.
+            // Window/UI events invalidate the cache immediately; a periodic
+            // refresh in _tick() catches anything that missed a signal.
+            this._windowActors = global.window_group.get_children();
+            this._uiChildren = Main.layoutManager.uiGroup.get_children();
+            this._sceneDirty = false;
+            this._uiDirty = false;
+            this._zDirty = true;
+            this._tickCount = 0;
+            this._sceneHandlers = [];
+
+            const handlers = this._sceneHandlers;
+            for (const obj of [global.window_group, Main.layoutManager.uiGroup]) {
+                handlers.push({ obj, id: obj.connect('actor-added',
+                    () => { this._sceneDirty = true; this._zDirty = true; }) });
+                handlers.push({ obj, id: obj.connect('actor-removed',
+                    () => { this._sceneDirty = true; this._zDirty = true; }) });
+            }
+            handlers.push({ obj: global.display, id: global.display.connect('notify::focus-window',
+                () => { this._zDirty = true; }) });
+            handlers.push({ obj: global.display, id: global.display.connect('restacked',
+                () => { this._zDirty = true; }) });
+
             // Monitor system scale changes
             let themeContext = St.ThemeContext.get_for_stage(global.stage);
             if (themeContext) {
@@ -224,6 +282,13 @@ export const GnomeletManager = GObject.registerClass(
                 this._updateInteractions();
             } else if (key === 'jump-power') {
                 this._updateJumpPower();
+            } else if (key === 'floor-z-order') {
+                this._floorMode = this._settings.get_string('floor-z-order');
+            } else if (key === 'dock-support') {
+                this._dockMode = this._settings.get_string('dock-support');
+            } else if (key === 'dock-z-order') {
+                // Re-apply the dock ordering immediately on change.
+                this._zDirty = true;
             }
         }
 
@@ -236,6 +301,12 @@ export const GnomeletManager = GObject.registerClass(
                 this._cancellable.cancel();
                 this._cancellable = null;
             }
+
+            // Disconnect scene-change handlers
+            for (const h of this._sceneHandlers) {
+                h.obj.disconnect(h.id);
+            }
+            this._sceneHandlers = [];
 
             let themeContext = St.ThemeContext.get_for_stage(global.stage);
             if (themeContext) {
@@ -423,7 +494,9 @@ export const GnomeletManager = GObject.registerClass(
             let dockContainer = null;
             let dockWindows = [];
 
-            let uiChildren = Main.layoutManager.uiGroup.get_children();
+            // Uses the cached uiGroup children list (see enable()/_tick()) —
+            // the expensive checks below are then only run when a dock exists.
+            let uiChildren = this._uiChildren;
 
             for (let child of uiChildren) {
                 if (!child.visible && !child.mapped) continue;
@@ -484,30 +557,34 @@ export const GnomeletManager = GObject.registerClass(
          */
         _tick() {
             try {
+                // Nothing to animate: don't even scan the scene.
+                if (this._gnomelets.length === 0) return;
+
                 if (this._surfaces) this._surfaces.beginTick();
 
-                this._windows = [];
-                let actors = global.window_group.get_children();
-                let focusWindow = global.display.focus_window;
-                let floorMode = this._settings.get_string('floor-z-order');
+                // Re-enumerate the scene only when it changed (see enable() for
+                // the invalidation signals); every 60 ticks (~3s) do a cheap
+                // refresh as a safety net against any missed signal.
+                this._tickCount++;
+                if (this._tickCount % 60 === 0 || this._sceneDirty) {
+                    this._windowActors = global.window_group.get_children();
+                    this._sceneDirty = false;
+                }
+                if (this._tickCount % 60 === 0 || this._uiDirty) {
+                    this._uiChildren = Main.layoutManager.uiGroup.get_children();
+                    this._uiDirty = false;
+                }
 
-                // Helper to check maximization
-                const isMax = (w) => {
-                    if (!w || w.minimized || w.get_window_type() !== Meta.WindowType.NORMAL) {
-                        return false;
-                    }
-
-                    // Exclude Desktop Icons NG (DING) invisible window
-                    if (w.gtk_application_object_path === '/com/rastersoft/ding') {
-                        return false;
-                    }
-
-                    return isWindowMaximized(w);
-                };
+                const actors = this._windowActors;
+                const focusWindow = global.display.focus_window;
+                const floorMode = this._floorMode;
+                const zDirty = this._zDirty;
+                this._zDirty = false;
 
                 // 1. Gather Key Indices
                 let focusedIndex = -1;
-                let maximizedIndices = [];
+                const maximizedIndices = this._maximizedIndices; // reused scratch array
+                maximizedIndices.length = 0;
 
                 for (let i = 0; i < actors.length; i++) {
                     let actor = actors[i];
@@ -516,7 +593,7 @@ export const GnomeletManager = GObject.registerClass(
                     if (actor.meta_window === focusWindow) {
                         focusedIndex = i;
                     }
-                    if (isMax(actor.meta_window)) {
+                    if (isRelevantWindow(actor.meta_window)) {
                         maximizedIndices.push(i);
                     }
                 }
@@ -527,7 +604,7 @@ export const GnomeletManager = GObject.registerClass(
                 let maxIndex = actors.length;
                 let forceBackground = false;
 
-                let focusedIsMaximized = (focusedIndex !== -1) && isMax(actors[focusedIndex].meta_window);
+                let focusedIsMaximized = (focusedIndex !== -1) && isRelevantWindow(actors[focusedIndex].meta_window);
 
                 if (floorMode === 'partial') {
                     if (focusedIsMaximized) {
@@ -572,7 +649,9 @@ export const GnomeletManager = GObject.registerClass(
                     }
                 }
 
-                // 3. Collect Valid Windows
+                // 3. Collect Valid Windows (array is reused across ticks)
+                const windows = this._windows;
+                windows.length = 0;
                 for (let i = 0; i < actors.length; i++) {
                     // Strict bounds check
                     if (i <= minIndex || i >= maxIndex) continue;
@@ -583,10 +662,10 @@ export const GnomeletManager = GObject.registerClass(
                     // Exclude DING from collision surfaces
                     if (actor.meta_window.gtk_application_object_path === '/com/rastersoft/ding') continue;
 
-                    if (actor.meta_window.minimized || isMax(actor.meta_window)) continue;
+                    if (actor.meta_window.minimized || isRelevantWindow(actor.meta_window)) continue;
 
                     let rect = actor.meta_window.get_frame_rect();
-                    this._windows.push({ rect, actor });
+                    windows.push({ rect, actor });
                 }
 
                 // 4. Find Docks (Dash to Dock / Dash to Panel)
@@ -605,15 +684,15 @@ export const GnomeletManager = GObject.registerClass(
                     }
                 }
 
-                let dockSupportMode = this._settings.get_string('dock-support');
+                let dockSupportMode = this._dockMode;
                 // Use the new modular scanner
                 let { dockContainer, dockWindows } = this._scanForDocks(allowDock, dockSupportMode);
                 if (dockWindows.length > 0) {
-                    this._windows.push(...dockWindows);
+                    windows.push(...dockWindows);
                 }
 
                 for (let p of this._gnomelets)
-                    p.update(this._windows, forceBackground, dockContainer, this._surfaces);
+                    p.update(windows, forceBackground, dockContainer, this._surfaces, zDirty);
 
                 // Starts at most one screen capture, for the gnomelet that
                 // needs it the most.

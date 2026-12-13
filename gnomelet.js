@@ -23,6 +23,14 @@ import {
     SURFACE_STEP_UP
 } from './utils.js';
 
+// Hoisted module constants: the animation frame sequences never change and
+// were being re-allocated on every call to _updateAnimation().
+const WALKING_FRAMES = [0, 1, 2, 3];
+const DRAG_FRAMES_FALLBACK = [1, 3];
+const DRAG_FRAMES = [6, 7];
+const WALK_ANIM_SPEED = 4;   // frame changes every 4 ticks
+const DRAG_ANIM_SPEED = 8;
+
 /**
  * Gnomelet Class
  * Represents a single animated character on the screen.
@@ -59,6 +67,17 @@ export const Gnomelet = GObject.registerClass(
             // --- Image Resources ---
             this._frameImages = frameImages;
 
+            // --- Cached/tracked state (avoids redundant work per tick) ---
+            this._monitors = null;         // monitor rects cache (see _updateMonitors)
+            this._monitorsList = null;     // identity of the cache source array
+            this._primaryMonitor = null;
+            this._posX = null;             // last position sent to the actor
+            this._posY = null;
+            this._lastSibling = null;      // last window actor we were stacked above
+            this._lastDockOrder = null;    // last dock-z-order value applied
+            this._footX0 = 0;              // reusable foot-span window
+            this._footX1 = 0;
+
             // --- Dimensions and Scale ---
             // Calculate initial dimensions accounting for interface scale
             let iconSize = this._updateDimensions();
@@ -92,6 +111,8 @@ export const Gnomelet = GObject.registerClass(
             // Set initial layer based on context (Fix for maximized window visibility)
             this._resetLayer();
             this.actor.set_position(this._x, this._y);
+            this._posX = Math.floor(this._x);
+            this._posY = Math.floor(this._y);
 
             this._updateInteraction();
             this.updateJumpPower();
@@ -150,6 +171,8 @@ export const Gnomelet = GObject.registerClass(
             // Adjust Y position so feet stay at the same ground level
             this._y = this._y + oldH - this._displayH;
             this.actor.set_position(this._x, this._y);
+            this._posX = Math.floor(this._x);
+            this._posY = Math.floor(this._y);
         }
 
         /**
@@ -240,6 +263,8 @@ export const Gnomelet = GObject.registerClass(
             global.window_group.add_child(this.actor);
 
             this.actor.set_position(this._x, this._y);
+            this._posX = Math.floor(this._x);
+            this._posY = Math.floor(this._y);
 
             return true;
         }
@@ -253,6 +278,8 @@ export const Gnomelet = GObject.registerClass(
             // Update internal coordinates to match where the actor ended up
             this._x = this.actor.x;
             this._y = this.actor.y;
+            this._posX = Math.floor(this._x);
+            this._posY = Math.floor(this._y);
 
             // Reset visual transforms that might be corrupted by external DND logic
             this.actor.rotation_angle_z = 0;
@@ -374,13 +401,15 @@ export const Gnomelet = GObject.registerClass(
             if (data.idleTimer !== undefined) this._idleTimer = data.idleTimer;
 
             this.actor.set_position(this._x, this._y);
+            this._posX = Math.floor(this._x);
+            this._posY = Math.floor(this._y);
             this.setFrame(this._frame); // Refresh frame in case type changed
         }
 
         /**
          * Main update loop for the gnomelet.
          */
-        update(windows, forceBackground, dockContainer, surfaces) {
+        update(windows, forceBackground, dockContainer, surfaces, restack = true) {
             if (!this.actor) return; // Guard against updates after destruction
             if (this._state === State.DRAGGING) {
                 this._updateAnimation();
@@ -407,23 +436,41 @@ export const Gnomelet = GObject.registerClass(
             this._x += this._vx;
             this._y += this._vy;
 
-            // Determine current monitor based on "feet" position
+            // Determine current monitor based on "feet" position.
+            // The monitor rects are cached (see _updateMonitors) and the search
+            // below reproduces the old filter()+sort() logic without any
+            // per-tick allocation.
             let feetX = this._x + this._displayW / 2;
             let feetY = this._y + this._displayH;
 
-            // Find monitors containing the X coordinate
-            let monitors = Main.layoutManager.monitors.filter(m => feetX >= m.x && feetX < m.x + m.width);
+            this._updateMonitors();
+            const mons = this._monitors;
+            let result = null;      // monitor with the smallest y whose span is below the feet
+            let maxYMon = null;     // monitor with the greatest y (fallback)
+            let maxY = -Infinity;
+            let matchCount = 0;
+            let firstMatch = null;
 
-            let currentMonitor = null;
-            if (monitors.length === 0) {
-                currentMonitor = Main.layoutManager.primaryMonitor;
-            } else if (monitors.length === 1) {
-                currentMonitor = monitors[0];
+            for (let i = 0; i < mons.length; i++) {
+                const m = mons[i];
+                if (feetX >= m.x && feetX < m.right) {
+                    matchCount++;
+                    if (matchCount === 1) firstMatch = m;
+                    if (m.y > maxY) { maxY = m.y; maxYMon = m; }
+                    if (feetY < m.bottom && (result === null || m.y < result.y))
+                        result = m;
+                }
+            }
+
+            let currentMonitor;
+            if (matchCount === 0) {
+                currentMonitor = this._primaryMonitor;
+            } else if (matchCount === 1) {
+                currentMonitor = firstMatch;
             } else {
-                // Handle vertically stacked monitors
-                monitors.sort((a, b) => a.y - b.y);
-                currentMonitor = monitors.find(m => feetY < m.y + m.height);
-                if (!currentMonitor) currentMonitor = monitors[monitors.length - 1];
+                // Handle vertically stacked monitors: prefer the topmost
+                // monitor the feet are still inside, else the lowest one.
+                currentMonitor = result || maxYMon;
             }
 
             let floorY = currentMonitor.y + currentMonitor.height;
@@ -503,8 +550,12 @@ export const Gnomelet = GObject.registerClass(
             }
 
             // --- Z-Ordering / Layering Logic ---
+            // Re-stacking over a window is only needed when the landing target
+            // changes or the scene was re-stacked (restack flag from Manager);
+            // calling set_child_above_sibling() on every tick was pure overhead.
             if (landedOnWindow && !landedOnWindow.isDock) {
                 // If on a window, it must be in the same group to be ordered relative to it
+                let target = landedOnWindow.actor;
                 let parent = this.actor.get_parent();
                 if (parent !== global.window_group) {
                     if (parent === Main.layoutManager.uiGroup) {
@@ -515,9 +566,14 @@ export const Gnomelet = GObject.registerClass(
                     global.window_group.add_child(this.actor);
                 }
 
-                global.window_group.set_child_above_sibling(this.actor, landedOnWindow.actor);
+                if (restack || this._lastSibling !== target) {
+                    global.window_group.set_child_above_sibling(this.actor, target);
+                    this._lastSibling = target;
+                }
 
             } else {
+                this._lastSibling = null;
+
                 // If on the floor, apply calculated Z-order preference (passed from Manager)
                 let parent = this.actor.get_parent();
 
@@ -533,12 +589,15 @@ export const Gnomelet = GObject.registerClass(
                         dockContainer.get_parent() === Main.layoutManager.uiGroup) {
 
                         let dockOrder = this._settings.get_boolean('dock-z-order');
-                        if (dockOrder) {
-                            // In Front of Dash to Dock
-                            Main.layoutManager.uiGroup.set_child_above_sibling(this.actor, dockContainer);
-                        } else {
-                            // Default: Behind Dash to Dock
-                            Main.layoutManager.uiGroup.set_child_below_sibling(this.actor, dockContainer);
+                        if (dockOrder !== this._lastDockOrder || restack) {
+                            this._lastDockOrder = dockOrder;
+                            if (dockOrder) {
+                                // In Front of Dash to Dock
+                                Main.layoutManager.uiGroup.set_child_above_sibling(this.actor, dockContainer);
+                            } else {
+                                // Default: Behind Dash to Dock
+                                Main.layoutManager.uiGroup.set_child_below_sibling(this.actor, dockContainer);
+                            }
                         }
                     }
                 } else {
@@ -634,8 +693,8 @@ export const Gnomelet = GObject.registerClass(
                 // is a ledge above the head, it is worth jumping on it.
                 if (!canJump && useSurfaces) {
                     let reach = Math.min(this._maxJumpHeight, SURFACE_CLIMB_LOOK_UP);
-                    let [footX0, footX1] = this._footSpan(currFeetX);
-                    let ledgeAbove = surfaces.findLedge(footX0, footX1,
+                    this._footSpan(currFeetX);
+                    let ledgeAbove = surfaces.findLedge(this._footX0, this._footX1,
                         currFeetY - reach, currFeetY - SURFACE_MIN_CLIMB,
                         SURFACE_COVERAGE_STEP, true /* nearest above the feet */);
 
@@ -661,17 +720,63 @@ export const Gnomelet = GObject.registerClass(
             }
 
             this._updateAnimation();
-            this.actor.set_position(Math.floor(this._x), Math.floor(this._y));
+
+            // Avoid touching the actor unless the (floored) position changed;
+            // Clutter translates a same-position set into extra layout work.
+            const posX = Math.floor(this._x);
+            const posY = Math.floor(this._y);
+            if (posX !== this._posX || posY !== this._posY) {
+                this._posX = posX;
+                this._posY = posY;
+                this.actor.set_position(posX, posY);
+            }
+        }
+
+        /**
+         * Caches the monitor rects so that the per-tick monitor lookup does not
+         * allocate a filtered/sorted array. The cache is rebuilt only when the
+         * monitor list object itself changes.
+         */
+        _updateMonitors() {
+            const list = Main.layoutManager.monitors;
+            if (this._monitorsList === list && this._monitors) return;
+            this._monitorsList = list;
+
+            const prim = Main.layoutManager.primaryMonitor;
+            const mons = [];
+            let primary = null;
+            for (let i = 0; i < list.length; i++) {
+                const m = list[i];
+                const rec = {
+                    x: m.x,
+                    y: m.y,
+                    width: m.width,
+                    height: m.height,
+                    right: m.x + m.width,
+                    bottom: m.y + m.height,
+                };
+                if (prim && m.x === prim.x && m.y === prim.y &&
+                    m.width === prim.width && m.height === prim.height) {
+                    primary = rec;
+                }
+                mons.push(rec);
+            }
+            this._monitors = mons;
+            this._primaryMonitor = primary || mons[0] || null;
         }
 
         /**
          * Horizontal span of the feet, used as the sampling window for edge
          * detection. Only the middle of the sprite is taken into account so a
          * gnomelet does not hang in the air by the tip of its sprite.
+         *
+         * The result is stored on the instance (this._footX0/_footX1) so that
+         * no temporary array is allocated for the (small) foot span.
          */
         _footSpan(feetX) {
             let half = Math.max(4, Math.floor(this._displayW * 0.22));
-            return [feetX - half, feetX + half];
+            this._footX0 = feetX - half;
+            this._footX1 = feetX + half;
         }
 
         /**
@@ -716,9 +821,12 @@ export const Gnomelet = GObject.registerClass(
          * and start falling when the line ends.
          */
         _probeSurface(surfaces, feetX, prevFeetY, feetY) {
-            let [x0, x1] = this._footSpan(feetX);
+            this._footSpan(feetX);
+            let x0 = this._footX0;
+            let x1 = this._footX1;
 
             let ledge;
+
             if (feetY - prevFeetY > 0.5) {
                 ledge = surfaces.findLedge(x0, x1, prevFeetY - 1, feetY,
                     SURFACE_COVERAGE_LAND);
@@ -884,10 +992,8 @@ export const Gnomelet = GObject.registerClass(
             let frameIndex = 0;
             switch (this._state) {
                 case State.WALKING:
-                    let walkFrames = [0, 1, 2, 3];
-                    let speed = 4; // Frame changes every 4 ticks
-                    let idx = Math.floor(this._animationTimer / speed) % walkFrames.length;
-                    frameIndex = walkFrames[idx];
+                    let idx = Math.floor(this._animationTimer / WALK_ANIM_SPEED) % WALKING_FRAMES.length;
+                    frameIndex = WALKING_FRAMES[idx];
                     break;
                 case State.IDLE:
                     frameIndex = 4;
@@ -898,12 +1004,9 @@ export const Gnomelet = GObject.registerClass(
                     break;
                 case State.DRAGGING:
                     // Cycle between two walking frames
-                    let dragFrames = [1, 3];
-                    if (this._frameImages[6] && this._frameImages[7]) {
-                        dragFrames = [6, 7];
-                    }
-                    let dragSpeed = 8;
-                    let dIdx = Math.floor(this._animationTimer / dragSpeed) % dragFrames.length;
+                    let dragFrames = (this._frameImages[6] && this._frameImages[7])
+                        ? DRAG_FRAMES : DRAG_FRAMES_FALLBACK;
+                    let dIdx = Math.floor(this._animationTimer / DRAG_ANIM_SPEED) % dragFrames.length;
                     frameIndex = dragFrames[dIdx];
                     break;
             }
@@ -914,10 +1017,11 @@ export const Gnomelet = GObject.registerClass(
          * Applies the frame and handles horizontal flipping (mirroring).
          */
         setFrame(frameIndex) {
-            if (this._frame === frameIndex && this._lastFacing === this.facingRight) return;
+            const facing = this.facingRight;
+            if (this._frame === frameIndex && this._lastFacing === facing) return;
 
             this._frame = frameIndex;
-            this._lastFacing = this.facingRight;
+            this._lastFacing = facing;
 
             if (this._frameImages && this._frameImages[frameIndex]) {
                 this._icon.set_gicon(this._frameImages[frameIndex]);
@@ -925,11 +1029,7 @@ export const Gnomelet = GObject.registerClass(
 
             // Horizontal mirroring
             this._icon.set_pivot_point(0.5, 0.5);
-            if (this.facingRight) {
-                this._icon.scale_x = 1;
-            } else {
-                this._icon.scale_x = -1;
-            }
+            this._icon.scale_x = facing ? 1 : -1;
         }
 
         /**

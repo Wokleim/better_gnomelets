@@ -138,6 +138,18 @@ export class SurfaceScanner {
         this._visibilityHook = null;
 
         this._readSettings();
+
+        // Cache the interface scale: St.ThemeContext lookups on every request
+        // were crossing into native code several times per tick.
+        const themeContext = St.ThemeContext.get_for_stage(global.stage);
+        this._themeContext = themeContext || null;
+        this._scale = themeContext ? (themeContext.scale_factor || 1) : 1;
+        if (themeContext) {
+            themeContext.connectObject('notify::scale-factor', () => {
+                this._scale = themeContext.scale_factor || 1;
+            }, this);
+        }
+
         this._settings.connectObject('changed', (s, key) => {
             if (key === 'surface-walking' || key === 'surface-sensitivity' ||
                 key === 'surface-scan-rate')
@@ -210,6 +222,10 @@ export class SurfaceScanner {
     destroy() {
         this._destroyed = true;
         this._settings.disconnectObject(this);
+        if (this._themeContext) {
+            this._themeContext.disconnectObject(this);
+            this._themeContext = null;
+        }
         this._patches.length = 0;
         this._requests.length = 0;
         this._pool.length = 0;
@@ -247,8 +263,7 @@ export class SurfaceScanner {
     }
 
     _captureScale() {
-        const themeContext = St.ThemeContext.get_for_stage(global.stage);
-        return themeContext ? themeContext.scale_factor || 1 : 1;
+        return this._scale;
     }
 
     _isCovered(rect, maxAge) {
