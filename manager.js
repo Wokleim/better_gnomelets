@@ -241,10 +241,14 @@ export const GnomeletManager = GObject.registerClass(
             this._sceneHandlers = [];
 
             const handlers = this._sceneHandlers;
+            // Clutter exposes child add/remove as 'child-added'/'child-removed'
+            // (there is no 'actor-added' in this version, not even on
+            // MetaWindowGroup), and both window_group and uiGroup are plain
+            // Clutter actors raising those signals on add_child()/remove_child().
             for (const obj of [global.window_group, Main.layoutManager.uiGroup]) {
-                handlers.push({ obj, id: obj.connect('actor-added',
+                handlers.push({ obj, id: obj.connect('child-added',
                     () => { this._sceneDirty = true; this._zDirty = true; }) });
-                handlers.push({ obj, id: obj.connect('actor-removed',
+                handlers.push({ obj, id: obj.connect('child-removed',
                     () => { this._sceneDirty = true; this._zDirty = true; }) });
             }
             handlers.push({ obj: global.display, id: global.display.connect('notify::focus-window',
